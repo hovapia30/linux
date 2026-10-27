@@ -36,6 +36,9 @@ int q6apm_send_cmd_sync(struct q6apm *apm, struct gpr_pkt *pkt,
 
 	pkt->hdr.dest_domain = audioreach_gpr_dest_domain(gdev);
 
+	/* Some ADSPs answer only the port the APM service is registered on */
+	pkt->hdr.src_port = gdev->svc.id;
+
 	return audioreach_send_cmd_sync(&gdev->dev, gdev, &apm->result, &apm->lock,
 					NULL, &apm->wait, pkt, rsp_opcode);
 }
