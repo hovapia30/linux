@@ -402,12 +402,6 @@ static const struct ipa_mem ipa_mem_local_data[] = {
 		.canary_count	= 2,
 	},
 	{
-		.id		= IPA_MEM_STATS_DROP,
-		.offset		= 0x3870,
-		.size		= 0x0020,
-		.canary_count	= 0,
-	},
-	{
 		.id		= IPA_MEM_MODEM,
 		.offset		= 0x3898,
 		.size		= 0x0d48,
@@ -424,6 +418,12 @@ static const struct ipa_mem ipa_mem_local_data[] = {
 		.offset		= 0x4ee8,
 		.size		= 0x0100,
 		.canary_count	= 2,
+	},
+	{
+		.id		= IPA_MEM_STATS_DROP,
+		.offset		= 0x4fe8,
+		.size		= 0x0018,
+		.canary_count	= 0,
 	},
 };
 
