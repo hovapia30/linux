@@ -23,6 +23,7 @@
 enum qcom_battmgr_variant {
 	QCOM_BATTMGR_SC8280XP,
 	QCOM_BATTMGR_SM8350,
+	QCOM_BATTMGR_SM8475,
 	QCOM_BATTMGR_SM8550,
 	QCOM_BATTMGR_X1E80100,
 };
@@ -104,6 +105,9 @@ enum qcom_battmgr_variant {
 #define CHARGE_CTRL_END_THR_MIN		55
 #define CHARGE_CTRL_END_THR_MAX		100
 #define CHARGE_CTRL_DELTA_SOC		5
+
+/* Firmware value for "time to full/empty unknown" */
+#define BATT_TIME_UNKNOWN		0xffff
 
 struct qcom_battmgr_enable_request {
 	struct pmic_glink_hdr hdr;
@@ -314,6 +318,9 @@ struct qcom_battmgr {
 
 	enum qcom_battmgr_variant variant;
 
+	/* Optional monitored-battery node, for the design voltage. */
+	struct power_supply_battery_info *bat_info;
+
 	struct power_supply *ac_psy;
 	struct power_supply *bat_psy;
 	struct power_supply *usb_psy;
@@ -461,7 +468,33 @@ static int qcom_battmgr_bat_sm8350_update(struct qcom_battmgr *battmgr,
 	if (psp >= ARRAY_SIZE(sm8350_bat_prop_map))
 		return -EINVAL;
 
+	/*
+	 * The SM8475 firmware answers BATT_POWER_NOW with a constant 10 W
+	 * placeholder, so derive it from voltage and current instead.
+	 */
+	if (battmgr->variant == QCOM_BATTMGR_SM8475 &&
+	    psp == POWER_SUPPLY_PROP_POWER_NOW) {
+		mutex_lock(&battmgr->lock);
+		ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET,
+						    BATT_VOLT_NOW, 0);
+		if (!ret)
+			ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET,
+							    BATT_CURR_NOW, 0);
+		if (!ret)
+			battmgr->status.power_now =
+				div_s64((s64)battmgr->status.voltage_now *
+					battmgr->status.current_now, MICRO);
+		mutex_unlock(&battmgr->lock);
+		return ret;
+	}
+
 	prop = sm8350_bat_prop_map[psp];
+	/*
+	 * The SM8475 firmware inserts BATT_CONSTANT_CURRENT at id 12, which
+	 * shifts BATT_TEMP and every later battery property by one.
+	 */
+	if (battmgr->variant == QCOM_BATTMGR_SM8475 && prop >= BATT_TEMP)
+		prop++;
 
 	mutex_lock(&battmgr->lock);
 	ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET, prop, 0);
@@ -509,6 +542,19 @@ out_unlock:
 	return ret;
 }
 
+/*
+ * Some phone firmware (SM8475) counts charge in mAh, while the power supply
+ * API wants µAh. Other firmware revisions already report µAh, which is far
+ * above the mAh range of any handset cell, so scale only the small values.
+ */
+static int qcom_battmgr_capacity(struct qcom_battmgr *battmgr, unsigned int value)
+{
+	if (battmgr->variant == QCOM_BATTMGR_SM8475 && value < 100000)
+		return value * 1000;
+
+	return value;
+}
+
 static int qcom_battmgr_bat_get_property(struct power_supply *psy,
 					 enum power_supply_property psp,
 					 union power_supply_propval *val)
@@ -516,6 +562,12 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
 	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
 	enum qcom_battmgr_unit unit = battmgr->unit;
 	int ret;
+
+	if (psp == POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN) {
+		if (!battmgr->bat_info)
+			return -ENODATA;
+		return power_supply_battery_info_get_prop(battmgr->bat_info, psp, val);
+	}
 
 	if (!battmgr->service_up)
 		return -EAGAIN;
@@ -568,25 +620,25 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
 		if (unit != QCOM_BATTMGR_UNIT_mAh)
 			return -ENODATA;
-		val->intval = battmgr->info.design_capacity;
+		val->intval = qcom_battmgr_capacity(battmgr, battmgr->info.design_capacity);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL:
 		if (unit != QCOM_BATTMGR_UNIT_mAh)
 			return -ENODATA;
-		val->intval = battmgr->info.last_full_capacity;
+		val->intval = qcom_battmgr_capacity(battmgr, battmgr->info.last_full_capacity);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_EMPTY:
 		if (unit != QCOM_BATTMGR_UNIT_mAh)
 			return -ENODATA;
-		val->intval = battmgr->info.capacity_low;
+		val->intval = qcom_battmgr_capacity(battmgr, battmgr->info.capacity_low);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_NOW:
 		if (unit != QCOM_BATTMGR_UNIT_mAh)
 			return -ENODATA;
-		val->intval = battmgr->status.capacity;
+		val->intval = qcom_battmgr_capacity(battmgr, battmgr->status.capacity);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
-		val->intval = battmgr->info.charge_count;
+		val->intval = qcom_battmgr_capacity(battmgr, battmgr->info.charge_count);
 		break;
 	case POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN:
 		if (unit != QCOM_BATTMGR_UNIT_mWh)
@@ -623,9 +675,13 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
 		val->intval = battmgr->status.soh_percent;
 		break;
 	case POWER_SUPPLY_PROP_TIME_TO_EMPTY_AVG:
+		if (battmgr->status.discharge_time == BATT_TIME_UNKNOWN)
+			return -ENODATA;
 		val->intval = battmgr->status.discharge_time;
 		break;
 	case POWER_SUPPLY_PROP_TIME_TO_FULL_AVG:
+		if (battmgr->status.charge_time == BATT_TIME_UNKNOWN)
+			return -ENODATA;
 		val->intval = battmgr->status.charge_time;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
@@ -893,6 +949,40 @@ static const struct power_supply_desc sm8350_bat_psy_desc = {
 	.type = POWER_SUPPLY_TYPE_BATTERY,
 	.properties = sm8350_bat_props,
 	.num_properties = ARRAY_SIZE(sm8350_bat_props),
+	.get_property = qcom_battmgr_bat_get_property,
+};
+
+/* The SM8475 board exposes its design voltage from the monitored battery. */
+static const enum power_supply_property sm8475_bat_props[] = {
+	POWER_SUPPLY_PROP_STATUS,
+	POWER_SUPPLY_PROP_HEALTH,
+	POWER_SUPPLY_PROP_PRESENT,
+	POWER_SUPPLY_PROP_CHARGE_TYPE,
+	POWER_SUPPLY_PROP_CAPACITY,
+	POWER_SUPPLY_PROP_VOLTAGE_OCV,
+	POWER_SUPPLY_PROP_VOLTAGE_NOW,
+	POWER_SUPPLY_PROP_VOLTAGE_MAX,
+	POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN,
+	POWER_SUPPLY_PROP_CURRENT_NOW,
+	POWER_SUPPLY_PROP_TEMP,
+	POWER_SUPPLY_PROP_TECHNOLOGY,
+	POWER_SUPPLY_PROP_CHARGE_COUNTER,
+	POWER_SUPPLY_PROP_CYCLE_COUNT,
+	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
+	POWER_SUPPLY_PROP_CHARGE_FULL,
+	POWER_SUPPLY_PROP_MODEL_NAME,
+	POWER_SUPPLY_PROP_TIME_TO_FULL_AVG,
+	POWER_SUPPLY_PROP_TIME_TO_EMPTY_AVG,
+	POWER_SUPPLY_PROP_INTERNAL_RESISTANCE,
+	POWER_SUPPLY_PROP_STATE_OF_HEALTH,
+	POWER_SUPPLY_PROP_POWER_NOW,
+};
+
+static const struct power_supply_desc sm8475_bat_psy_desc = {
+	.name = "qcom-battmgr-bat",
+	.type = POWER_SUPPLY_TYPE_BATTERY,
+	.properties = sm8475_bat_props,
+	.num_properties = ARRAY_SIZE(sm8475_bat_props),
 	.get_property = qcom_battmgr_bat_get_property,
 };
 
@@ -1409,6 +1499,15 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 	switch (opcode) {
 	case BATTMGR_BAT_PROPERTY_GET:
 		property = le32_to_cpu(resp->intval.property);
+		/* Map the SM8475 firmware's shifted ids back to the mainline ones. */
+		if (battmgr->variant == QCOM_BATTMGR_SM8475 && property >= BATT_TEMP) {
+			if (property == BATT_TEMP) {
+				/* BATT_CONSTANT_CURRENT, never requested */
+				battmgr->error = -ENODATA;
+				goto out_complete;
+			}
+			property--;
+		}
 		if (property == BATT_MODEL_NAME) {
 			if (payload_len != sizeof(resp->strval)) {
 				dev_warn(battmgr->dev,
@@ -1460,7 +1559,11 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			battmgr->info.voltage_max = le32_to_cpu(resp->intval.value);
 			break;
 		case BATT_CURR_NOW:
-			battmgr->status.current_now = le32_to_cpu(resp->intval.value);
+			if (battmgr->variant == QCOM_BATTMGR_SM8475)
+				/* This firmware reports charging current as negative */
+				battmgr->status.current_now = -le32_to_cpu(resp->intval.value);
+			else
+				battmgr->status.current_now = le32_to_cpu(resp->intval.value);
 			break;
 		case BATT_TEMP:
 			val = le32_to_cpu(resp->intval.value);
@@ -1643,6 +1746,7 @@ static const struct of_device_id qcom_battmgr_of_variants[] = {
 	{ .compatible = "qcom,kaanapali-pmic-glink", .data = (void *)QCOM_BATTMGR_SM8550 },
 	{ .compatible = "qcom,sc8180x-pmic-glink", .data = (void *)QCOM_BATTMGR_SC8280XP },
 	{ .compatible = "qcom,sc8280xp-pmic-glink", .data = (void *)QCOM_BATTMGR_SC8280XP },
+	{ .compatible = "qcom,sm8475-pmic-glink", .data = (void *)QCOM_BATTMGR_SM8475 },
 	{ .compatible = "qcom,sm8550-pmic-glink", .data = (void *)QCOM_BATTMGR_SM8550 },
 	{ .compatible = "qcom,x1e80100-pmic-glink", .data = (void *)QCOM_BATTMGR_X1E80100 },
 	/* Unmatched devices falls back to QCOM_BATTMGR_SM8350 */
@@ -1717,7 +1821,9 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 			return dev_err_probe(dev, PTR_ERR(battmgr->wls_psy),
 					     "failed to register wireless charing power supply\n");
 	} else {
-		if (battmgr->variant == QCOM_BATTMGR_SM8550)
+		if (battmgr->variant == QCOM_BATTMGR_SM8475)
+			psy_desc = &sm8475_bat_psy_desc;
+		else if (battmgr->variant == QCOM_BATTMGR_SM8550)
 			psy_desc = &sm8550_bat_psy_desc;
 		else
 			psy_desc = &sm8350_bat_psy_desc;
@@ -1726,6 +1832,11 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 		if (IS_ERR(battmgr->bat_psy))
 			return dev_err_probe(dev, PTR_ERR(battmgr->bat_psy),
 					     "failed to register battery power supply\n");
+
+		/* Optional monitored-battery node, for the design voltage */
+		if (battmgr->variant == QCOM_BATTMGR_SM8475 &&
+		    power_supply_get_battery_info(battmgr->bat_psy, &battmgr->bat_info))
+			battmgr->bat_info = NULL;
 
 		battmgr->usb_psy = devm_power_supply_register(dev, &sm8350_usb_psy_desc, &psy_cfg_supply);
 		if (IS_ERR(battmgr->usb_psy))
