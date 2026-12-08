@@ -36,6 +36,7 @@ enum qcom_battmgr_variant {
 #define NOTIF_BAT_PROPERTY		0x30
 #define NOTIF_USB_PROPERTY		0x32
 #define NOTIF_WLS_PROPERTY		0x34
+#define NOTIF_XM_STATUS			0x50
 #define NOTIF_BAT_STATUS		0x80
 #define NOTIF_BAT_INFO			0x81
 #define NOTIF_BAT_CHARGING_STATE	0x83
@@ -105,6 +106,11 @@ enum qcom_battmgr_variant {
 #define CHARGE_CTRL_END_THR_MIN		55
 #define CHARGE_CTRL_END_THR_MAX		100
 #define CHARGE_CTRL_DELTA_SOC		5
+
+#define BATTMGR_XM_PROPERTY_GET		0x50
+#define BATTMGR_XM_PROPERTY_SET		0x51
+
+#define XM_PROP_AUTHENTIC		3
 
 /* Firmware value for "time to full/empty unknown" */
 #define BATT_TIME_UNKNOWN		0xffff
@@ -320,6 +326,15 @@ struct qcom_battmgr {
 
 	/* Optional monitored-battery node, for the design voltage. */
 	struct power_supply_battery_info *bat_info;
+
+	/*
+	 * Xiaomi ADSP firmware limits charging to 5 V until the HLOS reports
+	 * the battery as authentic (XM_PROP_AUTHENTIC), which the stock
+	 * batterysecret daemon does on every plug-in.
+	 */
+	struct work_struct xm_auth_work;
+	bool xm_auth;
+	bool xm_authenticated;
 
 	struct power_supply *ac_psy;
 	struct power_supply *bat_psy;
@@ -1308,6 +1323,10 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
 	case NOTIF_WLS_PROPERTY:
 		power_supply_changed(battmgr->wls_psy);
 		break;
+	case NOTIF_XM_STATUS:
+		if (battmgr->xm_auth && !battmgr->xm_authenticated)
+			schedule_work(&battmgr->xm_auth_work);
+		break;
 	default:
 		dev_err(battmgr->dev, "unknown notification: %#x\n", notification);
 		break;
@@ -1610,6 +1629,18 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			break;
 		}
 		break;
+	case BATTMGR_XM_PROPERTY_SET:
+		if (payload_len != sizeof(resp->intval)) {
+			dev_warn(battmgr->dev,
+				 "invalid payload length for %#x: %zd\n",
+				 opcode, payload_len);
+			battmgr->error = -ENODATA;
+			break;
+		}
+
+		/* The firmware acknowledges a write with a nonzero code on failure. */
+		battmgr->error = le32_to_cpu(resp->intval.result);
+		break;
 	case BATTMGR_USB_PROPERTY_GET:
 		property = le32_to_cpu(resp->intval.property);
 		if (payload_len != sizeof(resp->intval)) {
@@ -1626,7 +1657,12 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 
 		switch (property) {
 		case USB_ONLINE:
-			battmgr->usb.online = le32_to_cpu(resp->intval.value);
+			val = le32_to_cpu(resp->intval.value);
+			if (val && !battmgr->usb.online && battmgr->xm_auth)
+				schedule_work(&battmgr->xm_auth_work);
+			else if (!val)
+				WRITE_ONCE(battmgr->xm_authenticated, false);
+			battmgr->usb.online = val;
 			break;
 		case USB_VOLT_NOW:
 			battmgr->usb.voltage_now = le32_to_cpu(resp->intval.value);
@@ -1714,6 +1750,32 @@ static void qcom_battmgr_callback(const void *data, size_t len, void *priv)
 		qcom_battmgr_sm8350_callback(battmgr, data, len);
 }
 
+static void qcom_battmgr_xm_auth_worker(struct work_struct *work)
+{
+	struct qcom_battmgr *battmgr = container_of(work, struct qcom_battmgr, xm_auth_work);
+	int ret;
+
+	if (!battmgr->service_up)
+		return;
+
+	mutex_lock(&battmgr->lock);
+	if (battmgr->xm_authenticated) {
+		mutex_unlock(&battmgr->lock);
+		return;
+	}
+
+	ret = qcom_battmgr_request_property(battmgr, BATTMGR_XM_PROPERTY_SET,
+					    XM_PROP_AUTHENTIC, 1);
+	if (!ret)
+		battmgr->xm_authenticated = true;
+	mutex_unlock(&battmgr->lock);
+
+	if (ret)
+		dev_warn(battmgr->dev, "failed to report battery as authentic: %d\n", ret);
+	else
+		dev_dbg(battmgr->dev, "battery reported as authentic\n");
+}
+
 static void qcom_battmgr_enable_worker(struct work_struct *work)
 {
 	struct qcom_battmgr *battmgr = container_of(work, struct qcom_battmgr, enable_work);
@@ -1727,6 +1789,9 @@ static void qcom_battmgr_enable_worker(struct work_struct *work)
 	ret = qcom_battmgr_request(battmgr, &req, sizeof(req));
 	if (ret)
 		dev_err(battmgr->dev, "failed to request power notifications\n");
+
+	if (battmgr->xm_auth)
+		schedule_work(&battmgr->xm_auth_work);
 }
 
 static void qcom_battmgr_pdr_notify(void *priv, int state)
@@ -1738,6 +1803,8 @@ static void qcom_battmgr_pdr_notify(void *priv, int state)
 		schedule_work(&battmgr->enable_work);
 	} else {
 		battmgr->service_up = false;
+		/* A restarted firmware has to be told again that the battery is genuine. */
+		WRITE_ONCE(battmgr->xm_authenticated, false);
 	}
 }
 
@@ -1788,6 +1855,8 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 		battmgr->variant = (unsigned long)match->data;
 	else
 		battmgr->variant = QCOM_BATTMGR_SM8350;
+
+	battmgr->xm_auth = of_machine_is_compatible("xiaomi,marble");
 
 	ret = qcom_battmgr_charge_control_thresholds_init(battmgr);
 	if (ret < 0)
@@ -1848,6 +1917,11 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 			return dev_err_probe(dev, PTR_ERR(battmgr->wls_psy),
 					     "failed to register wireless charing power supply\n");
 	}
+
+	ret = devm_work_autocancel(dev, &battmgr->xm_auth_work,
+				   qcom_battmgr_xm_auth_worker);
+	if (ret)
+		return ret;
 
 	ret = devm_work_autocancel(dev, &battmgr->enable_work,
 				   qcom_battmgr_enable_worker);
