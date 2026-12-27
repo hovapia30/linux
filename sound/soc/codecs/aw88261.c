@@ -979,6 +979,20 @@ static int aw88261_set_tdm_slot(struct snd_soc_dai *dai,
 		return -EINVAL;
 	}
 
+	/*
+	 * A link that drives more amplifiers than one stereo pair passes
+	 * every active slot: each amplifier then plays (and feeds back on)
+	 * the slot of its own channel, the "awinic,audio-channel" that also
+	 * selects its tuning in the ACF.
+	 */
+	chan = aw88261->aw_pa->channel;
+	if (hweight32(rx_mask) > 2 && chan < 16 && (rx_mask & BIT(chan))) {
+		aw88261->tx_slotvld_mask = chan << AW88261_I2S_TX_SLOTVLD_START_BIT;
+		aw88261->rxl_slotvld_mask = chan << AW88261_I2S_RXL_SLOTVLD_START_BIT;
+		aw88261->rxr_slotvld_mask = chan << AW88261_I2S_RXR_SLOTVLD_START_BIT;
+		return 0;
+	}
+
 	if (tx_mask != 0) {
 		if ((chan = __ffs(tx_mask)) > 16)
 			return -EINVAL;
