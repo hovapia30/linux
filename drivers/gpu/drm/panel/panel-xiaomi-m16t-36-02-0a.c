@@ -28,8 +28,7 @@ struct xiaomi_m16t {
 	struct regulator_bulk_data supplies[3];
 };
 
-static inline
-struct xiaomi_m16t *to_xiaomi_m16t(struct drm_panel *panel)
+static inline struct xiaomi_m16t *to_xiaomi_m16t(struct drm_panel *panel)
 {
 	return container_of_const(panel, struct xiaomi_m16t, panel);
 }
@@ -193,19 +192,22 @@ static int xiaomi_m16t_prepare(struct drm_panel *panel)
 	ret = mipi_dsi_picture_parameter_set(ctx->dsi, &pps);
 	if (ret < 0) {
 		dev_err(panel->dev, "failed to transmit PPS: %d\n", ret);
-		return ret;
+		goto err_power;
 	}
 
 	ret = mipi_dsi_compression_mode(ctx->dsi, true);
 	if (ret < 0) {
 		dev_err(dev, "failed to enable compression mode: %d\n", ret);
-		return ret;
+		goto err_power;
 	}
 
 	msleep(28); /* TODO: Is this panel-dependent? */
 
 	return 0;
 
+err_power:
+	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+	regulator_disable(ctx->supplies[2].consumer);
 err_vddd:
 	regulator_disable(ctx->supplies[1].consumer);
 err_vddio:
@@ -260,34 +262,32 @@ static int xiaomi_m16t_bl_update_status(struct backlight_device *bl)
 {
 	struct mipi_dsi_device *dsi = bl_get_data(bl);
 	u16 brightness = backlight_get_brightness(bl);
+	unsigned long mode_flags = dsi->mode_flags;
 	int ret;
 
 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 
 	ret = mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
+	dsi->mode_flags = mode_flags;
 	if (ret < 0)
 		return ret;
-
-	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 
 	return 0;
 }
 
-// TODO: Check if /sys/class/backlight/.../actual_brightness actually returns
-// correct values. If not, remove this function.
 static int xiaomi_m16t_bl_get_brightness(struct backlight_device *bl)
 {
 	struct mipi_dsi_device *dsi = bl_get_data(bl);
 	u16 brightness;
+	unsigned long mode_flags = dsi->mode_flags;
 	int ret;
 
 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 
 	ret = mipi_dsi_dcs_get_display_brightness_large(dsi, &brightness);
+	dsi->mode_flags = mode_flags;
 	if (ret < 0)
 		return ret;
-
-	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 
 	return brightness;
 }
