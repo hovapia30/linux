@@ -1891,6 +1891,70 @@ static int a6xx_gmu_rpmh_dep_votes_init(struct device *dev, u32 *votes,
 }
 
 /*
+ * A6xx/A7xx GMU firmware expects a per-GPU-OPP CX corner index in the
+ * dependency field of the perf table. The index points into the "cx.lvl"
+ * ARC table, so resolve it from the RPMH regulator level described by
+ * "qcom,opp-cx-level" in each OPP.
+ */
+static int a6xx_gmu_rpmh_cx_dep_votes_init(struct device *dev, u32 *votes,
+		unsigned long *freqs, int freqs_count)
+{
+	const u16 *cx;
+	size_t count;
+	bool found = false;
+	int i, ret;
+
+	cx = a6xx_gmu_rpmh_read_arc("cx.lvl", &count);
+	if (IS_ERR(cx))
+		return PTR_ERR(cx);
+
+	/* Disable the CX dependency if no OPP describes one. */
+	votes[0] = 0xffffffff;
+
+	for (i = 1; i < freqs_count; i++) {
+		struct dev_pm_opp *opp;
+		struct device_node *np;
+		int index;
+		u32 level;
+
+		opp = dev_pm_opp_find_freq_exact(dev, freqs[i], true);
+		if (IS_ERR(opp))
+			return PTR_ERR(opp);
+
+		np = dev_pm_opp_get_of_node(opp);
+		if (!np) {
+			dev_pm_opp_put(opp);
+			votes[i] = 0xffffffff;
+			continue;
+		}
+
+		ret = of_property_read_u32(np, "qcom,opp-cx-level", &level);
+		of_node_put(np);
+		dev_pm_opp_put(opp);
+		if (ret == -EINVAL) {
+			votes[i] = 0xffffffff;
+			continue;
+		} else if (ret) {
+			dev_err(dev, "Unable to read CX level for freq %lu\n",
+				freqs[i]);
+			return ret;
+		}
+
+		index = a6xx_gmu_rpmh_arc_index(dev, cx, count, level, false);
+		if (index < 0)
+			return index;
+
+		votes[i] = index;
+		found = true;
+	}
+
+	if (found)
+		votes[0] = 0;
+
+	return 0;
+}
+
+/*
  * The GMU votes with the RPMh for itself and on behalf of the GPU but we need
  * to construct the list of votes on the CPU and send it over. Query the RPMh
  * voltage levels and build the votes
@@ -1919,8 +1983,12 @@ static int a6xx_gmu_rpmh_votes_init(struct a6xx_gmu *gmu)
 	ret = a6xx_gmu_rpmh_arc_votes_init(&gpu->pdev->dev, gmu->gx_arc_votes,
 		gmu->gpu_freqs, gmu->nr_gpu_freqs, "gfx.lvl", sec_id);
 
-	ret |= a6xx_gmu_rpmh_dep_votes_init(&gpu->pdev->dev, gmu->dep_arc_votes,
-		gmu->gpu_freqs, gmu->nr_gpu_freqs);
+	if (adreno_is_a8xx(adreno_gpu))
+		ret |= a6xx_gmu_rpmh_dep_votes_init(&gpu->pdev->dev,
+			gmu->dep_arc_votes, gmu->gpu_freqs, gmu->nr_gpu_freqs);
+	else
+		ret |= a6xx_gmu_rpmh_cx_dep_votes_init(&gpu->pdev->dev,
+			gmu->dep_arc_votes, gmu->gpu_freqs, gmu->nr_gpu_freqs);
 
 	/* Build the CX votes */
 	ret |= a6xx_gmu_rpmh_arc_votes_init(gmu->dev, gmu->cx_arc_votes,
