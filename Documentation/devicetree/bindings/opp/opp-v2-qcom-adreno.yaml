@@ -8,8 +8,9 @@ title: Qualcomm Adreno compatible OPP supply
 
 description:
   Adreno GPUs present in Qualcomm's Snapdragon chipsets uses an OPP specific
-  ACD related information tailored for the specific chipset. This binding
-  provides the information needed to describe such a hardware value.
+  ACD and CX power-domain dependency information tailored for the specific
+  chipset. This binding provides the information needed to describe such
+  hardware values.
 
 maintainers:
   - Rob Clark <robdclark@gmail.com>
@@ -35,6 +36,14 @@ patternProperties:
       opp-peak-kBps: true
 
       opp-supported-hw: true
+
+      qcom,opp-cx-level:
+        description: |
+          RPMh CX regulator level (one of the RPMH_REGULATOR_LEVEL_* values)
+          required by the GPU while running at this OPP. The A6xx/A7xx GMU
+          uses it to vote for the CX corner matching the GPU frequency. It
+          may be omitted for OPPs that do not require a CX vote.
+        $ref: /schemas/types.yaml#/definitions/uint32
 
       qcom,opp-acd-level:
         description: |
@@ -70,6 +79,7 @@ examples:
             opp-level = <RPMH_REGULATOR_LEVEL_SVS_L1>;
             opp-peak-kBps = <8171875>;
             qcom,opp-acd-level = <0x882e5ffd>;
+            qcom,opp-cx-level = <RPMH_REGULATOR_LEVEL_SVS_L1>;
         };
 
         opp-550000000 {
