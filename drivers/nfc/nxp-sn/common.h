@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /******************************************************************************
  * Copyright (C) 2015, The Linux Foundation. All rights reserved.
  * Copyright (C) 2019-2023 NXP
