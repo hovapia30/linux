@@ -121,6 +121,7 @@ struct pmic_glink_altmode_port {
 	u8 hpd_state;
 	u8 hpd_irq;
 	u8 mux_ctrl;
+	bool dp_connected;
 };
 
 #define work_to_altmode(w) container_of((w), struct pmic_glink_altmode, enable_work)
@@ -159,6 +160,8 @@ static int pmic_glink_altmode_request(struct pmic_glink_altmode *altmode, u32 cm
 	req.cmd = cpu_to_le32(cmd);
 	req.arg = cpu_to_le32(arg);
 
+	/* A late ack of an earlier request that timed out is not this one's. */
+	reinit_completion(&altmode->pan_ack);
 	ret = pmic_glink_send(altmode->client, &req, sizeof(req));
 	if (ret) {
 		dev_err(altmode->dev, "failed to send altmode request: %#x (%d)\n", cmd, ret);
@@ -369,25 +372,36 @@ static void pmic_glink_altmode_worker(struct work_struct *work)
 						     alt_port->hpd_irq);
 		}
 
-		if (alt_port->hpd_state)
+		if (alt_port->hpd_state && alt_port->mux_ctrl != MUX_CTRL_STATE_NO_CONN) {
 			conn_status = connector_status_connected;
-		else
+			alt_port->dp_connected = true;
+		} else {
 			conn_status = connector_status_disconnected;
+			alt_port->dp_connected = false;
+		}
 
 		drm_aux_hpd_bridge_notify(&alt_port->bridge->dev, conn_status);
-	} else if (alt_port->mux_ctrl == MUX_CTRL_STATE_TUNNELING) {
-		if (alt_port->svid == USB_TYPEC_TBT_SID)
-			pmic_glink_altmode_enable_tbt(altmode, alt_port);
-		else
-			pmic_glink_altmode_enable_usb4(altmode, alt_port);
-	} else if (alt_port->mux_ctrl == MUX_CTRL_STATE_USB3_ONLY) {
-		pmic_glink_altmode_enable_usb(altmode, alt_port);
-	} else if (alt_port->mux_ctrl == MUX_CTRL_STATE_NO_CONN) {
-		pmic_glink_altmode_safe(altmode, alt_port);
 	} else {
-		dev_err(altmode->dev, "Got unknown mux_ctrl: %u on port %u, forcing safe mode\n",
-			alt_port->mux_ctrl, alt_port->index);
-		pmic_glink_altmode_safe(altmode, alt_port);
+		if (alt_port->dp_connected) {
+			alt_port->dp_connected = false;
+			drm_aux_hpd_bridge_notify(&alt_port->bridge->dev,
+						  connector_status_disconnected);
+		}
+
+		if (alt_port->mux_ctrl == MUX_CTRL_STATE_TUNNELING) {
+			if (alt_port->svid == USB_TYPEC_TBT_SID)
+				pmic_glink_altmode_enable_tbt(altmode, alt_port);
+			else
+				pmic_glink_altmode_enable_usb4(altmode, alt_port);
+		} else if (alt_port->mux_ctrl == MUX_CTRL_STATE_USB3_ONLY) {
+			pmic_glink_altmode_enable_usb(altmode, alt_port);
+		} else if (alt_port->mux_ctrl == MUX_CTRL_STATE_NO_CONN) {
+			pmic_glink_altmode_safe(altmode, alt_port);
+		} else {
+			dev_err(altmode->dev, "Got unknown mux_ctrl: %u on port %u, forcing safe mode\n",
+				alt_port->mux_ctrl, alt_port->index);
+			pmic_glink_altmode_safe(altmode, alt_port);
+		}
 	}
 
 	pmic_glink_altmode_request(altmode, ALTMODE_PAN_ACK, alt_port->index);
@@ -546,9 +560,19 @@ static void pmic_glink_altmode_put_switch(void *data)
 static void pmic_glink_altmode_enable_worker(struct work_struct *work)
 {
 	struct pmic_glink_altmode *altmode = work_to_altmode(work);
+	int tries;
 	int ret;
 
-	ret = pmic_glink_altmode_request(altmode, ALTMODE_PAN_EN, 0);
+	/*
+	 * Xiaomi's SoCCP firmware holds a request that reaches it just after
+	 * its channel opens until another message arrives; asking again gets
+	 * both answered.
+	 */
+	for (tries = 3; tries; tries--) {
+		ret = pmic_glink_altmode_request(altmode, ALTMODE_PAN_EN, 0);
+		if (ret != -ETIMEDOUT)
+			break;
+	}
 	if (ret)
 		dev_err(altmode->dev, "failed to request altmode notifications: %d\n", ret);
 }
