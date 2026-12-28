@@ -417,22 +417,25 @@ static int q6apm_voice_parse_session(struct q6apm_voice *voice)
 	u32 open_size, count, opened = 0, prepared = 0, calibrated[2] = { };
 	u32 i, j, previous = 0, started = 0;
 	struct q6apm_voice_board board;
+	u32 header_size;
 	int ret;
 
 	/* The voice links were made for the board the profile had at probe. */
 	if (size > SZ_256K || q6apm_voice_board_read(voice->firmware, &board) ||
 	    memcmp(&board, &voice->board, sizeof(board)))
 		return -EINVAL;
+	header_size = board.header_size;
 	open_size = get_unaligned_le32(data + 8);
 	count = get_unaligned_le32(data + 12);
-	if (open_size > size - Q6APM_VOICE_PROFILE_HEADER || !count ||
+	if (header_size > size ||
+	    open_size > size - header_size || !count ||
 	    count > VOICE_SESSION_MAX_COMMANDS)
 		return -EINVAL;
-	ret = q6apm_voice_parse_data(voice, data + Q6APM_VOICE_PROFILE_HEADER, open_size);
+	ret = q6apm_voice_parse_data(voice, data + header_size, open_size);
 	if (ret)
 		return ret;
-	data += Q6APM_VOICE_PROFILE_HEADER + open_size;
-	size -= Q6APM_VOICE_PROFILE_HEADER + open_size;
+	data += header_size + open_size;
+	size -= header_size + open_size;
 	for (i = 0; i < count; i++) {
 		struct q6apm_voice_command *command = &voice->commands[i];
 
@@ -958,8 +961,12 @@ struct q6apm_voice *q6apm_voice_create(struct snd_soc_component *component)
 		kfree(voice);
 		return NULL;
 	}
-	voice->profile = kasprintf(GFP_KERNEL, Q6APM_VOICE_PROFILE,
-				   component->card->driver_name, component->card->name);
+	if (voice->board.legacy)
+		voice->profile = kstrdup(Q6APM_VOICE_PROFILE_LEGACY, GFP_KERNEL);
+	else
+		voice->profile = kasprintf(GFP_KERNEL, Q6APM_VOICE_PROFILE,
+					   component->card->driver_name,
+					   component->card->name);
 	if (!voice->profile) {
 		kfree(voice);
 		return ERR_PTR(-ENOMEM);

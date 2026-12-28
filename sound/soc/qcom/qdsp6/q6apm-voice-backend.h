@@ -3,7 +3,9 @@
 #define __Q6APM_VOICE_BACKEND_H__
 
 #include <linux/cleanup.h>
+#include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
 #include <linux/firmware.h>
+#include <linux/of.h>
 #include <linux/slab.h>
 #include <linux/unaligned.h>
 #include <sound/soc.h>
@@ -18,8 +20,12 @@
  * header says what the board's voice links need.
  */
 #define Q6APM_VOICE_PROFILE "qcom/%s/%s-voice.bin"
+/* Installed Armbian rootfs carries the board voice profile under this path. */
+#define Q6APM_VOICE_PROFILE_LEGACY "qcom/marble-voice-active.bin"
 #define Q6APM_VOICE_PROFILE_MAGIC 0x4153564d /* MVSA */
+#define Q6APM_VOICE_PROFILE_VERSION_V1 1
 #define Q6APM_VOICE_PROFILE_VERSION 2
+#define Q6APM_VOICE_PROFILE_HEADER_V1 16
 #define Q6APM_VOICE_PROFILE_HEADER 40
 
 struct q6apm_voice_board {
@@ -31,6 +37,8 @@ struct q6apm_voice_board {
 	unsigned int tx_decimators;
 	/* CAL_KEYS volume levels the ACDB calibrates; index 0 is loudest */
 	unsigned int volume_levels;
+	unsigned int header_size;
+	bool legacy;
 };
 
 /*
@@ -41,10 +49,30 @@ static inline int q6apm_voice_board_read(const struct firmware *profile,
 					 struct q6apm_voice_board *board)
 {
 	const u8 *data = profile->data;
+	u32 version;
 
-	if (profile->size < Q6APM_VOICE_PROFILE_HEADER ||
-	    get_unaligned_le32(data) != Q6APM_VOICE_PROFILE_MAGIC ||
-	    get_unaligned_le32(data + 4) != Q6APM_VOICE_PROFILE_VERSION)
+	memset(board, 0, sizeof(*board));
+	if (profile->size < Q6APM_VOICE_PROFILE_HEADER_V1 ||
+	    get_unaligned_le32(data) != Q6APM_VOICE_PROFILE_MAGIC)
+		return -EINVAL;
+	version = get_unaligned_le32(data + 4);
+	if (version == Q6APM_VOICE_PROFILE_VERSION_V1) {
+		/*
+		 * V1 profiles carry only the graph and commands; board values
+		 * come from the Marble stock audio integration.
+		 */
+		board->rx_port = TERTIARY_TDM_RX_0;
+		board->tx_port = TX_CODEC_DMA_TX_3;
+		board->rx_rate = 96000;
+		board->rx_format = SNDRV_PCM_FORMAT_S32_LE;
+		board->tx_decimators = 0xa;
+		board->volume_levels = 11;
+		board->header_size = Q6APM_VOICE_PROFILE_HEADER_V1;
+		board->legacy = true;
+		return 0;
+	}
+	if (version != Q6APM_VOICE_PROFILE_VERSION ||
+	    profile->size < Q6APM_VOICE_PROFILE_HEADER)
 		return -EINVAL;
 	board->rx_port = get_unaligned_le32(data + 16);
 	board->tx_port = get_unaligned_le32(data + 20);
@@ -64,6 +92,7 @@ static inline int q6apm_voice_board_read(const struct firmware *profile,
 	}
 	board->tx_decimators = get_unaligned_le32(data + 32);
 	board->volume_levels = get_unaligned_le32(data + 36);
+	board->header_size = Q6APM_VOICE_PROFILE_HEADER;
 	if (!board->rx_rate || !board->tx_decimators ||
 	    !board->volume_levels || board->volume_levels > 32)
 		return -EINVAL;
@@ -80,8 +109,12 @@ static inline int q6apm_voice_board_load(struct snd_soc_card *card,
 
 	if (!name)
 		return -ENOMEM;
-	if (firmware_request_nowarn(&profile, name, card->dev))
-		return -ENOENT;
+	if (firmware_request_nowarn(&profile, name, card->dev)) {
+		if (!of_machine_is_compatible("xiaomi,marble") ||
+		    firmware_request_nowarn(&profile, Q6APM_VOICE_PROFILE_LEGACY,
+					    card->dev))
+			return -ENOENT;
+	}
 	return q6apm_voice_board_read(profile, board);
 }
 
