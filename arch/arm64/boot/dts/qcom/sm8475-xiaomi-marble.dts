@@ -275,6 +275,13 @@
 			reg = <0x0 0xb8000000 0x0 0x2b00000>;
 			no-map;
 		};
+
+		linux,cma {
+			compatible = "shared-dma-pool";
+			size = <0x0 0x8000000>;
+			reusable;
+			linux,cma-default;
+		};
 	};
 
 	/* Main camera (OV64B40) supplies, Android "CAMERA_W_DVDD" / "CAMERA_W_AVDD" */
