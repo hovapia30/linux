@@ -906,10 +906,16 @@ static int __soc_pcm_open(struct snd_soc_pcm_runtime *rtd,
 	if (rtd->dai_link->dynamic || rtd->dai_link->no_pcm)
 		goto dynamic;
 
-	/* Check that the codec and cpu DAIs are compatible */
-	soc_pcm_init_runtime_hw(substream);
+	/*
+	 * A link whose component open already supplied the PCM hardware keeps
+	 * it instead of intersecting the generic DAI capabilities.
+	 */
+	if (!rtd->dai_link->hw_from_component) {
+		/* Check that the codec and cpu DAIs are compatible */
+		soc_pcm_init_runtime_hw(substream);
 
-	snd_soc_dai_symmetric_update(substream);
+		snd_soc_dai_symmetric_update(substream);
+	}
 
 	ret = soc_hw_sanity_check(substream);
 	if (ret < 0)

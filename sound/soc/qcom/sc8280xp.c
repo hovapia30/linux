@@ -670,6 +670,8 @@ static int sc8280xp_add_voice_links(struct snd_soc_card *card)
 		link->playback_only = !i;
 		link->capture_only = i;
 		link->be_hw_params_fixup = NULL;
+		/* q6apm-dai sets runtime->hw in its component open callback. */
+		link->hw_from_component = 1;
 	}
 	card->dai_link = links;
 	card->num_links = count + 2;
