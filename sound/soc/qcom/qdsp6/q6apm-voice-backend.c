@@ -40,18 +40,36 @@ void q6apm_voice_backend_trigger(struct snd_pcm_substream *stream, int cmd)
 {
 	struct snd_soc_pcm_runtime *rtd;
 	struct snd_soc_dai *dai;
-	int i, ret;
+	bool start, stop;
+	int i;
 
 	if (!stream)
 		return;
+	start = cmd == SNDRV_PCM_TRIGGER_START ||
+		cmd == SNDRV_PCM_TRIGGER_RESUME ||
+		cmd == SNDRV_PCM_TRIGGER_PAUSE_RELEASE;
+	stop = cmd == SNDRV_PCM_TRIGGER_STOP ||
+	       cmd == SNDRV_PCM_TRIGGER_SUSPEND ||
+	       cmd == SNDRV_PCM_TRIGGER_PAUSE_PUSH;
 	rtd = snd_soc_substream_to_rtd(stream);
 	snd_pcm_stream_lock_irq(stream);
 	for_each_rtd_codec_dais(rtd, i, dai) {
-		if (!dai->driver->ops || !dai->driver->ops->trigger)
-			continue;
-		ret = dai->driver->ops->trigger(stream, cmd, dai);
-		if (ret)
+		const struct snd_soc_dai_ops *ops = dai->driver->ops;
+		bool mute_at_trigger = ops && ops->mute_unmute_on_trigger;
+		int ret = 0;
+
+		/* Match snd_soc_pcm_dai_trigger(): mute before stopping a clock. */
+		if (stop && mute_at_trigger)
+			snd_soc_dai_digital_mute(dai, 1, stream->stream);
+		if (ops && ops->trigger)
+			ret = ops->trigger(stream, cmd, dai);
+		if (ret) {
 			dev_warn(dai->dev, "voice trigger %d failed: %d\n", cmd, ret);
+			continue;
+		}
+		/* The bit clock now runs, so the amplifier can lock its PLL. */
+		if (start && mute_at_trigger)
+			snd_soc_dai_digital_mute(dai, 0, stream->stream);
 	}
 	snd_pcm_stream_unlock_irq(stream);
 }
